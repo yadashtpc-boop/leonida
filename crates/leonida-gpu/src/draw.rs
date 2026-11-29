@@ -1101,8 +1101,12 @@ impl State {
         let address = match self.roots_ref(compute).get(usize::from(slot)) {
             Some(&Root::Table(table)) => crate::descriptor::view(table + u64::from(dword) * 4)
                 .and_then(|view| {
-                    crate::descriptor::host::structure_address(&view)
-                        .or_else(|| crate::descriptor::host::buffer_range(&view).map(|r| r.0))
+                    let structure = if leonida_shader::emit::view_addrs_on() {
+                        crate::descriptor::host::structure_address(&view)
+                    } else {
+                        None
+                    };
+                    structure.or_else(|| crate::descriptor::host::buffer_range(&view).map(|r| r.0))
                 })
                 .unwrap_or(0),
             _ => 0,

@@ -1668,13 +1668,16 @@ impl HostHeap {
             }
         }
         let stride = view.and_then(view_stride);
-        if let Some((_, _, data)) = &self.strides
+        let view_addrs_on = leonida_shader::emit::view_addrs_on();
+        if (stride.is_some() || view.is_none() || view_addrs_on)
+            && let Some((_, _, data)) = &self.strides
             && index < leonida_shader::emit::SLOT_STRIDES_COUNT
         {
             use leonida_shader::emit::SLOT_VIEW_ADDRESSES;
             let address = view
                 .and_then(|view| {
-                    structure_address(view).or_else(|| buffer_range(view).map(|r| r.0))
+                    let structure = view_addrs_on.then(|| structure_address(view)).flatten();
+                    structure.or_else(|| buffer_range(view).map(|r| r.0))
                 })
                 .unwrap_or(0);
             let at = (SLOT_VIEW_ADDRESSES + 2 * index) as usize;
@@ -2194,13 +2197,14 @@ pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
 
 /// The title address of a ray-tracing acceleration-structure view. Its
 /// descriptor has no resource object; the console stores `Location` in
-/// 256-byte units.
+/// byte address.
 pub(crate) fn structure_address(view: &View) -> Option<u64> {
     let View::Shader(_, Some(desc)) = view else {
         return None;
     };
     (desc[1] == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32)
-        .then(|| (u64::from(desc[3]) | (u64::from(desc[4]) << 32)) >> 8)
+        .then(|| u64::from(desc[4]) | (u64::from(desc[5]) << 32))
+        .filter(|&address| address != 0)
 }
 
 /// The title memory the host slot of buffer view `view` is made on
@@ -3166,11 +3170,15 @@ mod tests {
         let location = 0x1234_5678_9a00u64;
         let mut desc = [0; 10];
         desc[1] = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
-        desc[3] = location as u32;
-        desc[4] = (location >> 32) as u32;
+        desc[4] = location as u32;
+        desc[5] = (location >> 32) as u32;
         let view = View::Shader(0, Some(desc));
-        assert_eq!(structure_address(&view), Some(location >> 8));
+        assert_eq!(structure_address(&view), Some(location));
         assert_eq!(buffer_range(&view), None);
+
+        desc[4] = 0;
+        desc[5] = 0;
+        assert_eq!(structure_address(&View::Shader(0, Some(desc))), None);
 
         desc[1] = 0;
         assert_eq!(structure_address(&View::Shader(0, Some(desc))), None);

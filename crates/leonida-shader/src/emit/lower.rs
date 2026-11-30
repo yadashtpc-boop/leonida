@@ -1460,12 +1460,26 @@ fn f16_nearest_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("LEONIDA_F16_NEAREST").is_some_and(|v| v == "1"))
 }
 
+/// `LEONIDA_VIEW_ADDRS=1` enables address reads for computed resource-heap
+/// indices. Off by default until the translated ray-tracing programs have
+/// been checked in a gameplay run.
+pub fn view_addrs_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_VIEW_ADDRS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_VIEW_ADDRS").is_some_and(|v| v == "1"))
+}
+
 #[cfg(test)]
 thread_local! {
     /// A test's choice for [`f16_nearest_on`], for its thread only.
     pub(super) static TEST_F16_NEAREST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// A test's choice for [`filter_3d_on`], for its thread only.
     pub(super) static TEST_FILTER_3D: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`view_addrs_on`], for its thread only.
+    pub(super) static TEST_VIEW_ADDRS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// `LEONIDA_FILTER_3D=1`: a level-0 sample of a 3D texture with an immediate
@@ -3552,6 +3566,21 @@ impl<'a> Lower<'a> {
         use super::shader::USER_VIEW_ADDRESS;
         let a = self.scalar.get(&site).copied()?;
         let rp = *self.x.native.layout.get(a.param)?;
+        let count = match self.x.p.blocks.get(site.0)?.insts.get(site.1)?.name()
+            .strip_prefix("s_load_dword")?
+        {
+            "" => 1,
+            "x2" => 2,
+            "x4" => 4,
+            "x8" => 8,
+            "x16" => 16,
+            _ => return None,
+        };
+        // Computed heap indices may read an unaligned number of descriptor
+        // dwords. The opt-in path floors those offsets to their heap slot.
+        if rp.root == RootType::ResourceHeap && view_addrs_on() && count <= 4 {
+            return self.slot_view_address(site);
+        }
         if rp.root != RootType::Table || a.dynamic.is_some() || a.offset % 32 != 0 {
             return None;
         }
@@ -3573,6 +3602,37 @@ impl<'a> Lower<'a> {
         let lo = self.host_word(RootType::Other(USER_VIEW_ADDRESS), rp.slot, dword);
         let hi = self.host_word(RootType::Other(USER_VIEW_ADDRESS + 1), rp.slot, dword);
         Some((lo, hi))
+    }
+
+    /// The title address stored beside the stride for the resource-heap slot
+    /// read by `site`, selected at runtime by its computed dynamic index.
+    fn slot_view_address(&mut self, site: Site) -> Option<(V, V)> {
+        use super::shader::{SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_VIEW_ADDRESSES};
+        let slot = self.heap_index(site, 0, false).ok()?;
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let last = self.s.m.i32(SLOT_STRIDES_COUNT - 1);
+        let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
+        self.s.m.tag(slot, Tag::Clamp);
+        let shift = self.s.m.i32(3);
+        let byte = self.s.m.bin(c, Bin::Shl, slot, shift);
+        let start = self.s.m.i32(SLOT_VIEW_ADDRESSES * 4);
+        let byte = self.s.m.bin(c, Bin::Add, byte, start);
+        let handle = self.s.root_srv_handle(SLOT_STRIDES);
+        let undef = self.s.m.undef(i32t);
+        let mask = self.s.m.i8(3);
+        let align = self.s.m.i32(4);
+        let loaded = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[handle, byte, undef, mask, align],
+        );
+        let lo = self.s.m.extract(c, loaded, 0);
+        let hi = self.s.m.extract(c, loaded, 1);
+        Some((self.as_int(lo), self.as_int(hi)))
     }
 
     /// `lo`, `hi` plus the instruction's byte offset `off`, with the carry.
@@ -11799,6 +11859,10 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
         Barycentric::PerspectivePullModel => return None,
     })
 }
+
+#[cfg(test)]
+#[path = "view_address_tests.rs"]
+mod view_address_tests;
 
 #[cfg(test)]
 #[path = "lower_tests.rs"]

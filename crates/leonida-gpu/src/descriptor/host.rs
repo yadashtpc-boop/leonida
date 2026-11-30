@@ -196,7 +196,7 @@ pub(crate) struct HostHeap {
     /// View heaps: the bytes per element of the buffer view at each title
     /// slot, for shaders that pick a buffer by an index they compute
     /// (`leonida_shader::emit::SLOT_STRIDES`): an upload buffer of
-    /// `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapping.
+    /// `SLOT_STRIDES_DWORDS` dwords, its GPU address and its mapping.
     strides: Option<(ID3D12Resource, u64, usize)>,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
@@ -2080,7 +2080,12 @@ impl HostHeap {
         ));
         let strides = (!sampler)
             .then(|| {
-                let bytes = u64::from(leonida_shader::emit::SLOT_STRIDES_COUNT) * 4;
+                let dwords = if leonida_shader::emit::view_addrs_on() {
+                    leonida_shader::emit::SLOT_STRIDES_DWORDS
+                } else {
+                    leonida_shader::emit::SLOT_STRIDES_COUNT
+                };
+                let bytes = u64::from(dwords) * 4;
                 let (buffer, data) = host.upload_buffer(bytes)?;
                 // SAFETY: the buffer's whole mapping; a live buffer.
                 let gpu = unsafe {
@@ -3502,6 +3507,7 @@ impl HostHeap {
         }
         let (stride, kind) = view.map_or((None, 0), view_stride_and_kind);
         self.write_stride(index, stride.unwrap_or(0) | kind);
+        self.write_view_address(index, view.and_then(view_address).unwrap_or(0));
         let was = if stride.is_some() {
             self.buffers.put(index);
             true
@@ -3525,6 +3531,21 @@ impl HostHeap {
             // single aligned dword: either value is one the slot had, and
             // dynamic slots are exclusively owned until submission finishes).
             unsafe { (*data as *mut u32).add(index as usize).write_volatile(word) };
+        }
+    }
+
+    /// Writes the title address of the view at heap slot `index` into the
+    /// address portion of the same table as its stride.
+    #[inline]
+    fn write_view_address(&self, index: u32, address: u64) {
+        use leonida_shader::emit::{SLOT_STRIDES_COUNT, view_addrs_on};
+        if let Some((_, _, data)) = &self.strides
+            && view_addrs_on()
+            && index < SLOT_STRIDES_COUNT
+        {
+            // SAFETY: gated allocation includes both dwords and they are
+            // aligned volatile stores, so readers may see either old or new.
+            unsafe { write_view_address_words(*data as *mut u32, index, address) };
         }
     }
 
@@ -4262,6 +4283,20 @@ impl HostHeap {
     }
 }
 
+/// Writes the two address dwords for `index` in a mapped view table.
+///
+/// # Safety
+/// `words` must point to writable dwords through `SLOT_VIEW_ADDRESSES + 2 * index + 1`.
+unsafe fn write_view_address_words(words: *mut u32, index: u32, address: u64) {
+    use leonida_shader::emit::SLOT_VIEW_ADDRESSES;
+    let at = (SLOT_VIEW_ADDRESSES + 2 * index) as usize;
+    // SAFETY: upheld by the caller; dword indices are within the allocation.
+    unsafe {
+        words.add(at).write_volatile(address as u32);
+        words.add(at + 1).write_volatile((address >> 32) as u32);
+    }
+}
+
 /// Slots of this thread's own in heaps the card does not see, two of views
 /// and two of samplers (`which` 0 or 1): descriptors are made there and
 /// copied whole into the heaps it does see. Made in place they are seen half
@@ -4432,7 +4467,7 @@ pub(crate) fn view_address(view: &View) -> Option<u64> {
     const STRUCTURE: u32 = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
     match view {
         View::Shader(_, Some(desc)) if desc[1] == STRUCTURE => {
-            Some(u64::from(desc[4]) | u64::from(desc[5]) << 32)
+            Some((u64::from(desc[3]) | u64::from(desc[4]) << 32) >> 8)
         }
         _ => buffer_range(view).map(|range| range.0),
     }
@@ -5840,6 +5875,61 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn structure_view_addresses_use_console_location_units() {
+        let location = 0x1234_5678_9a00u64;
+        let mut desc = [0u32; 10];
+        desc[1] = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+        desc[3] = location as u32;
+        desc[4] = (location >> 32) as u32;
+        let view = View::Shader(0, Some(desc));
+        assert_eq!(view_address(&view), Some(location >> 8));
+        assert_eq!(buffer_range(&view), None);
+    }
+
+    #[test]
+    fn the_slot_view_address_uses_two_dwords() {
+        use leonida_shader::emit::SLOT_VIEW_ADDRESSES;
+        let mut table = vec![0u32; SLOT_VIEW_ADDRESSES as usize + 4];
+        let address = 0x1234_5678_9abc_def0u64;
+        // SAFETY: the test allocated beyond the two dwords for slot 1.
+        unsafe { write_view_address_words(table.as_mut_ptr(), 1, address) };
+        assert_eq!(table[SLOT_VIEW_ADDRESSES as usize + 2], address as u32);
+        assert_eq!(table[SLOT_VIEW_ADDRESSES as usize + 3], (address >> 32) as u32);
+    }
+
+    #[test]
+    fn a_heap_slot_tracks_its_view_address_when_enabled() {
+        use leonida_shader::emit::{SLOT_VIEW_ADDRESSES, view_addrs_on};
+        if !view_addrs_on() {
+            return;
+        }
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return;
+        };
+        let data = heap.strides.as_ref().map(|s| s.2).unwrap();
+        // SAFETY: dwords inside the gated table mapping.
+        let word = |k: u32| unsafe { (data as *const u32).add(k as usize).read_volatile() };
+        let slot = |i: u32| {
+            (
+                word(i),
+                word(SLOT_VIEW_ADDRESSES + 2 * i),
+                word(SLOT_VIEW_ADDRESSES + 2 * i + 1),
+            )
+        };
+        let at = 0x7fee_0000_0040u64;
+        let buffer = |at: u64| {
+            let mut desc = [0u32; 16];
+            (desc[1], desc[4], desc[6], desc[7]) = (1, 2, 10, 16);
+            (desc[10], desc[11]) = (at as u32, (at >> 32) as u32);
+            View::Placed(false, [1; 14], desc)
+        };
+        heap.note_buffer(3, Some(&buffer(at)), false);
+        assert_eq!(slot(3), (16, (at + 32) as u32, ((at + 32) >> 32) as u32));
+        heap.note_buffer(3, None, false);
+        assert_eq!(slot(3), (0, 0, 0));
+    }
 
     #[test]
     fn uint_image_class_requires_an_exact_native_volume_view() {

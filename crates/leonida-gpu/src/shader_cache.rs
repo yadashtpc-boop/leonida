@@ -51,6 +51,7 @@ const KEYED: &[&str] = &[
     "LEONIDA_UINT_IMAGES",
     "LEONIDA_CODE_TABLE_CHUNKS",
     "LEONIDA_F16_NEAREST",
+    "LEONIDA_VIEW_ADDRS",
     "LEONIDA_FILTER_3D",
     "LEONIDA_HELPER_OWN",
     "LEONIDA_FIRSTLANE_OWN",
@@ -541,6 +542,23 @@ mod tests {
             let mut bytes = b"same translator source and host".to_vec();
             append_switches(&mut bytes, |name| {
                 if name == "LEONIDA_CODE_TABLE_CHUNKS" {
+                    setting.map(Into::into)
+                } else {
+                    None
+                }
+            });
+            blake3::hash(&bytes)
+        };
+        assert_ne!(fingerprint(None), fingerprint(Some("1")));
+        assert_ne!(fingerprint(Some("0")), fingerprint(Some("1")));
+    }
+
+    #[test]
+    fn view_address_mode_is_part_of_the_translation_key() {
+        let fingerprint = |setting: Option<&str>| {
+            let mut bytes = b"same translator source and host".to_vec();
+            append_switches(&mut bytes, |name| {
+                if name == "LEONIDA_VIEW_ADDRS" {
                     setting.map(Into::into)
                 } else {
                     None

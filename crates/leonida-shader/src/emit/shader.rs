@@ -16,7 +16,7 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads buffers through descriptors it picks from the view heap at an
 /// index it computes (SM 6.6 dynamic resources): a raw buffer of
-/// [`SLOT_STRIDES_COUNT`] dwords the host keeps, dword `i` the bytes per
+/// [`SLOT_STRIDES_DWORDS`] dwords the host keeps, dword `i` the bytes per
 /// element of the buffer view at heap slot `i` (0: none or not a buffer).
 /// The console's descriptor holds that stride and its hardware multiplies
 /// the element index by it; the program's code does not say it, and the
@@ -39,6 +39,12 @@ pub const VIEW_INTEGER: u32 = 1 << 31;
 pub const VIEW_SIGNED: u32 = 1 << 30;
 /// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
+/// Dwords in [`SLOT_STRIDES`]: one stride per slot followed by two address
+/// dwords per slot (`0` when the slot has no supported buffer address).
+pub const SLOT_STRIDES_DWORDS: u32 = 3 * SLOT_STRIDES_COUNT;
+/// First dword of the title addresses in [`SLOT_STRIDES`]. Slot `i` uses
+/// dwords `SLOT_VIEW_ADDRESSES + 2 * i` and the following dword.
+pub const SLOT_VIEW_ADDRESSES: u32 = SLOT_STRIDES_COUNT;
 
 /// Title memory by address (`resource::MEMORY`): console code reads and
 /// writes through raw 40-bit addresses it takes from root constants,
